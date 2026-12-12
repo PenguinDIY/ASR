@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行时产物（上传缓存、转写结果、日志）
+outputs/
+*.log
+
+# 媒体文件（测试音频/输出，避免误提交）
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.srt
+*.vtt
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 本地配置
+.env
+.env.*

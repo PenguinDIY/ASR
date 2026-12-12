@@ -1,0 +1,10 @@
+# SenseVoiceSmall ASR 运行依赖（asr venv）
+#
+# 本 venv 以 --system-site-packages 创建，复用宿主 CosyVoice 环境中的：
+#   torch==2.8.0+cu128  torchaudio==2.8.0+cu128
+#   gradio==5.4.0  fastapi==0.115.6  uvicorn==0.30.0  python-multipart==0.0.12
+#   modelscope  soundfile  librosa  transformers  numpy==1.26.4(宿主)
+#
+# numpy 在这里显式降到 1.26.4 与宿主保持一致，避免 matplotlib 等依赖冲突。
+funasr==1.4.29
+numpy==1.26.4
