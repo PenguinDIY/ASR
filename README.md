@@ -1,5 +1,7 @@
 # SenseVoiceSmall 本地语音识别（FunASR）
 
+> 仓库：<https://github.com/PenguinDIY/ASR> ｜ 许可证：MIT（权重另见文末）
+
 阿里通义实验室 **SenseVoiceSmall**（多语言 ASR + 语种/情感/事件识别）的本地部署层，基于 [FunASR](https://github.com/modelscope/FunASR)（MIT）推理框架，Windows + RTX 5060 8GB 实测可用。
 
 - 模型：`iic/SenseVoiceSmall`（约 0.9 GB）
