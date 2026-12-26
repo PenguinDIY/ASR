@@ -59,7 +59,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\projects\voice\ASR\script
 - Swagger：<http://127.0.0.1:50010/docs>
 - 健康检查：<http://127.0.0.1:50010/health>
 
-首次加载约 5–11 s，以 `/health` 返回 `ready: true` 为准。`startup_ms.total` 是从服务模块开始导入到模型初始化结束的毫秒数（失败时也返回）。分项为 `server`、`torch`、`funasr`、`device` 和 `model`，其中 `model` 包含内置 VAD。
+以 `/health` 返回 `ready: true` 为准。`startup_ms.total` 是从服务模块开始导入到模型初始化和预热结束的毫秒数（失败时也返回）。分项为 `server`、`torch`、`funasr`、`device`、`model` 和可选的 `warmup`，其中 `model` 包含内置 VAD。
+
+### FunASR 轻量加载
+
+默认后端仍为 `funasr`，不转换 ONNX、不量化。对本地标准 SenseVoiceSmall 和 FSMN-VAD，使用已安装的 FunASR 1.4.29，在进程专用临时目录中仅载入推理依赖，保留原模型、特征提取和后处理实现，不改动安装目录或替换全局 FunASR 包。只从可信环境及可信模型目录加载。权重使用 `mmap`、`meta` 和 `assign=True` 严格加载，保留检查点精度。CUDA 默认用一秒静音预热重采样、VAD 和主模型，不使用个人录音。
+
+`/health.loader` 显示 `lite`、`auto_model` 或 `onnxruntime`。版本、配置、临时目录权限或检查点不兼容时会尝试标准 AutoModel，并在 `loader_error` 给出原因。设置 `ASR_FUNASR_LITE=0` 可使用标准加载路径，`ASR_WARMUP=0` 可关闭轻量路径的 CUDA 预热；修改后重启服务。标准路径仍保留内存转写优化。
 
 仅调用 API 不加载 Gradio；首次访问 `/` 或 `/ui` 才初始化界面，耗时不计入启动时间。时间戳分段复用已加载的 VAD，只有旧版 FunASR 未暴露所需接口时才另行加载。未配置 VAD 或检测出错时按最长 30 秒分块转写；成功检测为静音时返回空结果。
 

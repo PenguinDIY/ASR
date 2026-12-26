@@ -109,6 +109,8 @@ def health():
         "backend": engine.backend,
         "requested_backend": engine.requested_backend,
         "backend_error": engine.backend_error,
+        "loader": engine.loader,
+        "loader_error": engine.loader_error,
         "offload": engine.resource_status(),
         "device": engine.device,
         "version": __version__,

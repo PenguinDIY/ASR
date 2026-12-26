@@ -23,6 +23,7 @@ from __future__ import annotations
 import gc
 import inspect
 import json
+import logging
 import os
 import re
 import subprocess
@@ -143,6 +144,8 @@ class ASREngine:
         self.requested_backend = (backend or os.getenv("ASR_BACKEND") or "funasr").lower()
         self.backend = self.requested_backend
         self.backend_error = ""
+        self.loader = ""
+        self.loader_error = ""
         self._target = ""
         self._gate = RequestGate()
         self.sample_rate = 16000
@@ -206,15 +209,12 @@ class ASREngine:
         model = OnnxBackend(self.model_dir, self.backend)
         self.device = model.device
         self._model = model
+        self.loader = "onnxruntime"
 
     def _load_funasr(self):
         t0 = time.perf_counter()
         import torch
         self.startup_ms["torch"] = round((time.perf_counter() - t0) * 1000)
-        t0 = time.perf_counter()
-        from funasr import AutoModel
-        self.startup_ms["funasr"] = round((time.perf_counter() - t0) * 1000)
-
         t0 = time.perf_counter()
         if not self.device:
             self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -224,6 +224,21 @@ class ASREngine:
         self.device = device_arg
         self.startup_ms["device"] = round((time.perf_counter() - t0) * 1000)
 
+        self.loader_error = ""
+        self._vad_kwargs = None
+        if os.getenv("ASR_FUNASR_LITE", "1") != "0" and os.path.isfile(os.path.join(self.model_dir, "config.yaml")):
+            try:
+                self._load_local_model()
+                return
+            except Exception as exc:
+                self.loader_error = f"{type(exc).__name__}: {exc}"
+                logging.warning("精简加载不可用，回退完整 FunASR：%s", self.loader_error)
+                self._model = self._vad_kwargs = None
+            gc.collect()
+        self.loader = "auto_model"
+        t0 = time.perf_counter()
+        from funasr import AutoModel
+        self.startup_ms["funasr"] = round((time.perf_counter() - t0) * 1000)
         kwargs = dict(
             model=self.model_dir,
             vad_model=self.vad_dir if os.path.isdir(self.vad_dir) else None,
@@ -248,6 +263,39 @@ class ASREngine:
                 and isinstance(getattr(model, "vad_kwargs", None), dict)):
             self._vad_kwargs = model.vad_kwargs.copy()
         self._model = model
+
+    def _load_local_model(self):
+        started = time.perf_counter()
+        from .lite import LocalModel, components
+        modules = components()
+        before_model = time.perf_counter()
+        self.startup_ms["funasr"] = round((before_model - started) * 1000)
+        model = LocalModel(modules, self.model_dir, self.vad_dir if os.path.isdir(self.vad_dir) else None,
+                           self.device)
+        self.load_seconds = time.perf_counter() - before_model
+        self.startup_ms["model"] = round(self.load_seconds * 1000)
+        self.loader = "lite"
+        self._model = model
+        self._vad_kwargs = model.vad_kwargs
+        if self.device.startswith("cuda") and os.getenv("ASR_WARMUP", "1") != "0":
+            import io
+            import wave
+            import torch
+            before = time.perf_counter()
+            # Include the resampler used by common 48 kHz microphone uploads.
+            # Exercise both models even if VAD classifies the input as silence.
+            source = io.BytesIO()
+            with wave.open(source, 'wb') as wav:
+                wav.setparams((1, 2, 48000, 0, 'NONE', ''))
+                wav.writeframes(bytes(48000 * 2))
+            source.seek(0)
+            samples = decode_audio(source)
+            with torch.random.fork_rng(devices=[torch.device(self.device).index or 0]):
+                if model.vad_model is not None:
+                    self._vad_segments(samples)
+                self._raw_text(samples, "auto", True)
+                torch.cuda.synchronize(self.device)
+            self.startup_ms["warmup"] = round((time.perf_counter() - before) * 1000)
 
     def _load_fallback_vad(self):
         """仅在旧版 FunASR 未暴露内置 VAD 推理接口时加载。"""
@@ -344,19 +392,24 @@ class ASREngine:
             try:
                 bounds = self._vad_segments(samples)
             except Exception as exc:
-                import logging
                 logging.warning("VAD 失败，使用有界整段识别: %s", exc)
             else:
                 # A successful empty VAD result is silence, not a reason to retry.
                 if not timestamps and len(bounds) > 1:
-                    from funasr.utils.vad_utils import merge_vad
+                    if self.loader == "lite":
+                        merge_vad = self._model.merge
+                    else:
+                        from funasr.utils.vad_utils import merge_vad
                     merged = merge_vad([[round(a * 1000), round(b * 1000)] for a, b in bounds], 15000)
                     return [(a / 1000, b / 1000) for a, b in merged]
                 return bounds
         return light_audio.energy_segments(samples, self.sample_rate, False)
 
     def _segment(self, start: float, end: float, raw: str) -> Dict:
-        rich = rich_text(raw) if self.backend == "funasr" else light_audio.render(raw)
+        if self.loader == "lite":
+            rich = self._model.postprocess(raw).strip()
+        else:
+            rich = rich_text(raw) if self.backend == "funasr" else light_audio.render(raw)
         return {
             "start": round(start, 3), "end": round(end, 3), "raw": raw,
             "text": _plain_text(rich), "text_rich": rich,
