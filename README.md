@@ -1,4 +1,4 @@
-# SenseVoiceSmall 本地语音识别（FunASR）
+# SenseVoiceSmall 本地语音识别（FunASR / ONNX Runtime）
 
 > 仓库：<https://github.com/PenguinDIY/ASR> ｜ 许可证：MIT（权重另见文末）
 
@@ -9,7 +9,7 @@
 - 输出：文本（含标点/ITN）、分段、语种、情感、声学事件
 - 接口：OpenAI 兼容 `POST /v1/audio/transcriptions` + 原生 `POST /asr` + Gradio 页面
 
-## 实测指标（本机 RTX 5060 8GB）
+## FunASR 实测指标（本机 RTX 5060 8GB）
 
 | 指标 | 数值 |
 |---|---|
@@ -63,7 +63,42 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\projects\voice\ASR\script
 
 仅调用 API 不加载 Gradio；首次访问 `/` 或 `/ui` 才初始化界面，耗时不计入启动时间。时间戳分段复用已加载的 VAD，只有旧版 FunASR 未暴露所需接口时才另行加载。无 VAD 或检测不到边界时，仍按整段转写。
 
+## 选择推理后端
+
+默认使用 FunASR。ONNX 需另备 ONNX Runtime、SentencePiece 和导出权重，详见 [ONNX 部署与导出](ONNX.md)。无需改 API 请求或 Gradio 操作。
+
+```powershell
+# 以下任选一种；-Backend / --backend 优先于 ASR_BACKEND
+.\scripts\start-asr.ps1 -Backend onnx_cpu
+..\tools\venvs\asr\Scripts\python.exe -m app.server --backend onnx_int8
+```
+
+| `ASR_BACKEND` | 运行设备 | 模型 |
+|---|---|---|
+| `funasr` | `ASR_DEVICE` 或自动检测 | 原始 SenseVoiceSmall + 可选 fsmn-vad |
+| `onnx_cpu` | CPU | `onnx/model.onnx` |
+| `onnx_int8` | CPU | `onnx/model.int8.onnx` |
+| `onnx_cuda` | CUDA:0 | `onnx/model.onnx`，需要 CUDAExecutionProvider |
+
+- ONNX 的设备由后端名决定。启动时 ONNX 加载失败会尝试 FunASR；`onnx_cpu` / `onnx_int8` 回退也固定在 CPU。`/health` 的 `requested_backend`、`backend` 和 `backend_error` 分别表示选择、实际后端、回退原因；启动失败另见 `error`。ONNX 的 `startup_ms.onnx` 是导入和创建会话时间，成功时也计为 `model`，勿相加。
+- ONNX 推理不依赖 torch/FunASR。先用 ffmpeg 转成 16 kHz 单声道 PCM16 WAV，失败时用 soundfile（变采样率另需 SciPy）。`timestamps=true` 使用 20 ms 能量帧与约 0.5 s 停顿切分，并在语音两端留约 0.2 s；嘈杂环境、低音量和呼吸停顿的边界可能与 fsmn-vad 不同。连续音频最多每 30 s 切一次，即使 `timestamps=false` 也限制模型输入并仅合并文本，不返回分段。
+- `language`、`use_itn` 仍传给模型；从原始标签提取语言、情感、事件，保留模型标点与数字。ONNX 使用轻量标签清理和表情映射，`text_rich` 的表情合并、空格等可能与 FunASR 有差异。
+
 ## HTTP API
+
+### 本机显存控制
+
+仅允许回环地址、无 `Origin` 且带 `X-SoulMate-Control: 1` 的 POST。勿将这两个路由经反向代理暴露给远端；此请求头不是身份凭证。
+
+```powershell
+$headers = @{ 'X-SoulMate-Control' = '1' }
+Invoke-RestMethod -Method Post -Headers $headers http://127.0.0.1:50010/api/offload
+Invoke-RestMethod -Method Post -Headers $headers http://127.0.0.1:50010/api/load
+```
+
+- `POST /api/offload` 将 FunASR 主模型、内置及已加载的备用 VAD 搬到 CPU，或销毁 ONNX CUDA 会话；下次推理按需恢复。加 `?hold=true` 可暂停自动恢复，转写请求返回 503；`?hold=false` 解除暂停且保持卸载。`POST /api/load` 立即恢复原设备并解除暂停。固定 CPU 后端不会转 GPU 或暂停。
+- 控制响应含 `ok`、`changed`、`offload`。重复操作返回 `changed=false`。推理（包括 Gradio）或设备切换进行中，控制请求立即返回 409；不符合本机检查则为 403。
+- `GET /health` 的 `ready` 表示服务初始化成功；`offload.enabled` 表示支持 GPU 换出，`loaded` 表示模型在目标设备上，`paused` 表示暂停，另有 `state`、`active_requests`、`device`、`target_device`。`torch_vram_allocated_mb` 和 `torch_vram_reserved_mb` 仅统计本进程 PyTorch 分配器，不含 ONNX Runtime 与驱动的显存，不能据此判断 CUDA 会话是否存在。
 
 ### OpenAI 兼容
 
@@ -137,7 +172,8 @@ print(res["text"])
 |---|---|---|
 | `ASR_MODEL_DIR` | 模型目录 | `<BASE>\models\SenseVoiceSmall` |
 | `ASR_VAD_DIR` | VAD 目录 | `<BASE>\models\fsmn-vad` |
-| `ASR_DEVICE` | `cuda:0` / `cpu` | 自动 |
+| `ASR_BACKEND` | `funasr` / `onnx_cpu` / `onnx_cuda` / `onnx_int8` | `funasr` |
+| `ASR_DEVICE` | FunASR 的 `cuda:0` / `cpu` | 自动 |
 | `ASR_PY` | python.exe | `tools\venvs\asr\Scripts\python.exe` |
 
 ## 重新安装 / 换机

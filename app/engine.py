@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""SenseVoiceSmall 推理封装（基于 FunASR）。
+"""SenseVoiceSmall 推理封装（FunASR / ONNX Runtime）。
 
 约定目录布局（可用环境变量覆盖）：
 
@@ -13,13 +13,14 @@
     ASR_MODEL_DIR   SenseVoiceSmall 目录
     ASR_VAD_DIR     fsmn-vad 目录
     ASR_DEVICE      cuda:0 / cpu
+    ASR_BACKEND     funasr / onnx_cpu / onnx_cuda / onnx_int8
 
 说明：
-    SenseVoice 本身不输出时间戳，因此 `timestamps=True` 时用 fsmn-vad
-    先切分音频，再逐段识别，得到真实的段级起止时间；关闭时整段一次识别，更快。
+    时间戳来自 fsmn-vad 或 ONNX 路径的轻量能量分段，不是逐字对齐。
 """
 from __future__ import annotations
 
+import gc
 import inspect
 import json
 import os
@@ -28,7 +29,13 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import suppress
 from typing import Dict, List, Optional, Tuple
+
+from . import light_audio
+from .resources import RequestGate, move_funasr, torch_memory
+
+BACKENDS = ("funasr", "onnx_cpu", "onnx_cuda", "onnx_int8")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_MODEL_DIR = os.path.join(ROOT, "models", "SenseVoiceSmall")
@@ -41,7 +48,7 @@ VAD_DIR = os.environ.get("ASR_VAD_DIR") or DEFAULT_VAD_DIR
 
 LANG_RE = re.compile(r"<\|(zh|en|yue|ja|ko|nospeech)\|>")
 EMO_RE = re.compile(r"<\|(HAPPY|SAD|ANGRY|NEUTRAL|FEARFUL|DISGUSTED|SURPRISED|EMO_UNKNOWN)\|>")
-EVENT_RE = re.compile(r"<\|(BGM|Speech|Applause|Laughter|Cry|Sneeze|Cough|Breath)\|>")
+EVENT_RE = re.compile(r"<\|(BGM|Speech|Applause|Laughter|Cry|Sneeze|Cough|Breath|Sing|Speech_Noise|Event_UNK)\|>")
 EMOJI_RE = re.compile(
     "[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF\uFE0F\u200D]+"
 )
@@ -78,13 +85,13 @@ def probe_duration(path: str) -> float:
         return 0.0
 
 
+def _plain_text(rich: str) -> str:
+    return re.sub(r"\s{2,}", " ", EMOJI_RE.sub("", rich)).strip()
+
+
 def clean_text(raw: str) -> str:
     """去掉 SenseVoice 的富文本标签，保留标点（ITN 已处理）。"""
-    from funasr.utils.postprocess_utils import rich_transcription_postprocess
-
-    text = rich_transcription_postprocess(raw)
-    text = EMOJI_RE.sub("", text)
-    return re.sub(r"\s{2,}", " ", text).strip()
+    return _plain_text(rich_text(raw))
 
 
 def rich_text(raw: str) -> str:
@@ -108,7 +115,7 @@ def _join_text(parts: List[str]) -> str:
         part = part.strip()
         if not part:
             continue
-        if out and re.search(r"[A-Za-z0-9]$", out) and re.match(r"[A-Za-z0-9]", part):
+        if out and re.search(r"[A-Za-z0-9가-힣]$", out) and re.match(r"[A-Za-z0-9가-힣]", part):
             out += " "
         out += part
     return re.sub(r"\s{2,}", " ", out).strip()
@@ -118,24 +125,45 @@ class ASREngine:
     """懒加载的 SenseVoice 推理单例。"""
 
     def __init__(self, model_dir: Optional[str] = None, vad_dir: Optional[str] = None,
-                 device: Optional[str] = None):
+                 device: Optional[str] = None, backend: Optional[str] = None):
         self.model_dir = model_dir or os.environ.get("ASR_MODEL_DIR") or MODEL_DIR
         self.vad_dir = vad_dir or os.environ.get("ASR_VAD_DIR") or VAD_DIR
         self.device = device or os.environ.get("ASR_DEVICE") or ""
+        self.requested_backend = (backend or os.getenv("ASR_BACKEND") or "funasr").lower()
+        self.backend = self.requested_backend
+        self.backend_error = ""
+        self._target = ""
+        self._gate = RequestGate()
         self.sample_rate = 16000
         self.load_seconds = 0.0
         self.startup_ms: Dict[str, int] = {}
         self._model = None
         self._vad_kwargs = None
         self._fallback_vad = None
-        # Gradio 回调和 HTTP 请求在不同线程，共用同一个有运行时状态的模型。
-        self._inference_lock = threading.Lock()
 
     # ---------------- 加载 ----------------
     def load(self):
-        if self._model is not None:
-            return self
+        with self._gate.control(loading=True):
+            self._ensure_loaded()
+            self._gate.paused = False
+        return self
 
+    def _ensure_loaded(self):
+        if self.loaded:
+            return
+        if self._target:
+            # 卸载后恢复同一后端，不因暂时性错误改变设备或丢失暂停状态。
+            if self.backend == "funasr":
+                if self._model is None:
+                    self._load_funasr()
+                else:
+                    self._move(self._target)
+            else:
+                self._load_onnx()
+            return
+
+        if self.backend not in BACKENDS:
+            raise ValueError(f"无效的 ASR_BACKEND: {self.backend}")
         self.startup_ms.clear()
         if not os.path.isdir(self.model_dir):
             raise RuntimeError(
@@ -143,6 +171,32 @@ class ASREngine:
                 f"请先运行 ASR\\scripts\\download-model.ps1"
             )
 
+        if self.backend != "funasr":
+            t0 = time.perf_counter()
+            try:
+                self._load_onnx()
+            except Exception as exc:
+                self.backend_error = f"{type(exc).__name__}: {exc}"
+                if self.backend in ("onnx_cpu", "onnx_int8"):
+                    self.device = "cpu"
+                self.backend = "funasr"
+            finally:
+                self.startup_ms["onnx"] = round((time.perf_counter() - t0) * 1000)
+        if self.backend == "funasr":
+            self._load_funasr()
+        else:
+            self.load_seconds = time.perf_counter() - t0
+            self.startup_ms["model"] = self.startup_ms["onnx"]
+        self._target = self.device
+
+    def _load_onnx(self):
+        from .onnx_backend import OnnxBackend
+
+        model = OnnxBackend(self.model_dir, self.backend)
+        self.device = model.device
+        self._model = model
+
+    def _load_funasr(self):
         t0 = time.perf_counter()
         import torch
         self.startup_ms["torch"] = round((time.perf_counter() - t0) * 1000)
@@ -183,7 +237,6 @@ class ASREngine:
                 and isinstance(getattr(model, "vad_kwargs", None), dict)):
             self._vad_kwargs = model.vad_kwargs.copy()
         self._model = model
-        return self
 
     def _load_fallback_vad(self):
         """仅在旧版 FunASR 未暴露内置 VAD 推理接口时加载。"""
@@ -205,10 +258,57 @@ class ASREngine:
 
     @property
     def loaded(self) -> bool:
-        return self._model is not None
+        return self._model is not None and self.device == self._target
+
+    def resource_status(self) -> dict:
+        gate = self._gate
+        state = "loaded" if self.loaded else "offloaded" if self._target else "unloaded"
+        if gate.paused:
+            state = "paused"
+        return {
+            "enabled": self._target.startswith("cuda"), "loaded": self.loaded,
+            "state": gate.transition or state, "active_requests": gate.active_requests, "paused": gate.paused,
+            "target_device": self._target, "device": self.device,
+            **torch_memory(self._target),
+        }
+
+    def _move(self, device: str):
+        try:
+            move_funasr(self._model, self._fallback_vad, self._vad_kwargs, device)
+        except Exception:
+            # 部分模块迁移失败时不要留下混合设备的模型；下次请求重新构造。
+            self._model = self._fallback_vad = self._vad_kwargs = None
+            self.device = self._target
+            raise
+        self.device = device
+
+    def control(self, loading: bool, hold: bool = False) -> bool:
+        """只对实际使用 CUDA 的后端生效。hold=False 解除暂停，不主动回载。"""
+        with self._gate.control(loading):
+            if not self._target.startswith("cuda"):
+                return False
+            before = (self.loaded, self._gate.paused)
+            if loading:
+                self._ensure_loaded()
+                self._gate.paused = False
+            else:
+                if self.loaded:
+                    if self.backend == "funasr":
+                        self._move("cpu")
+                        import torch
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                    else:
+                        self._model = None
+                        self.device = ""
+                        gc.collect()
+                self._gate.paused = hold
+            return before != (self.loaded, self._gate.paused)
 
     # ---------------- 内部：识别 ----------------
     def _raw_text(self, audio_path: str, language: str, use_itn: bool) -> str:
+        if self.backend != "funasr":
+            return self._model.recognize(audio_path, language or "auto", bool(use_itn))
         gen_kwargs = dict(
             input=audio_path,
             cache={},
@@ -219,8 +319,7 @@ class ASREngine:
             merge_length_s=15,
         )
         gen_kwargs = _filter_kwargs(self._model.generate, gen_kwargs)
-        with self._inference_lock:
-            res = self._model.generate(**gen_kwargs)
+        res = self._model.generate(**gen_kwargs)
         items = res if isinstance(res, list) else [res]
         return " ".join(
             (item.get("text") or "") for item in items
@@ -228,32 +327,47 @@ class ASREngine:
         ).strip()
 
     def _decode_wav(self, src: str) -> str:
-        """用 ffmpeg 统一解码为 16k 单声道 wav；失败则原样返回。"""
+        """转为 16k 单声道 PCM16；ONNX 无 ffmpeg 时用 soundfile 兜底。"""
         os.makedirs(TMP_DIR, exist_ok=True)
         dst = os.path.join(TMP_DIR, f"{uuid.uuid4().hex[:8]}.wav")
         try:
             subprocess.run(
                 ["ffmpeg", "-y", "-loglevel", "error", "-i", src,
-                 "-ar", str(self.sample_rate), "-ac", "1", dst],
+                 "-vn", "-ar", str(self.sample_rate), "-ac", "1", "-c:a", "pcm_s16le", dst],
                 check=True, capture_output=True, timeout=600,
             )
             return dst
         except (OSError, subprocess.SubprocessError):
-            return src
+            with suppress(OSError):
+                os.remove(dst)
+            if self.backend == "funasr":
+                return src
+        import soundfile as sf
+        data, rate = sf.read(src, dtype="float32", always_2d=True)
+        mono = data.mean(axis=1)
+        if rate != self.sample_rate:
+            from scipy.signal import resample_poly
+            mono = resample_poly(mono, self.sample_rate, rate)
+        try:
+            sf.write(dst, mono, self.sample_rate, subtype="PCM_16")
+        except Exception:
+            with suppress(OSError):
+                os.remove(dst)
+            raise
+        return dst
 
     def _vad_segments(self, wav_path: str) -> List[Tuple[float, float]]:
         """返回 [(start_s, end_s), ...]，失败返回空列表。"""
         if not os.path.isdir(self.vad_dir):
             return []
         try:
-            with self._inference_lock:
-                if self._vad_kwargs is not None:
-                    res = self._model.inference(
-                        input=wav_path, model=self._model.vad_model,
-                        kwargs=self._vad_kwargs.copy(), cache={},
-                    )
-                else:
-                    res = self._load_fallback_vad().generate(input=wav_path, cache={})
+            if self._vad_kwargs is not None:
+                res = self._model.inference(
+                    input=wav_path, model=self._model.vad_model,
+                    kwargs=self._vad_kwargs.copy(), cache={},
+                )
+            else:
+                res = self._load_fallback_vad().generate(input=wav_path, cache={})
             values = res[0].get("value") if isinstance(res, list) and res else None
             if not values:
                 return []
@@ -261,79 +375,76 @@ class ASREngine:
         except Exception:
             return []
 
+    def _segment(self, start: float, end: float, raw: str) -> Dict:
+        rich = rich_text(raw) if self.backend == "funasr" else light_audio.render(raw)
+        return {
+            "start": round(start, 3), "end": round(end, 3), "raw": raw,
+            "text": _plain_text(rich), "text_rich": rich,
+        }
+
     def _segment_transcribe(self, wav_path: str, language: str,
-                            use_itn: bool) -> List[Dict]:
+                            use_itn: bool, timestamps: bool) -> List[Dict]:
         import soundfile as sf
 
         try:
             data, sr = sf.read(wav_path, dtype="float32", always_2d=False)
         except Exception:
+            if self.backend != "funasr":
+                raise
             return []
 
-        bounds = self._vad_segments(wav_path)
-        if not bounds:
-            return []
+        if self.backend == "funasr":
+            bounds = self._vad_segments(wav_path)
+        else:
+            bounds = light_audio.energy_segments(data, sr, timestamps)
 
         segments: List[Dict] = []
         os.makedirs(TMP_DIR, exist_ok=True)
         for start, end in bounds:
             i0 = max(0, int(start * sr))
             i1 = min(len(data), int(end * sr))
-            if i1 - i0 < int(0.1 * sr):
-                continue
-            chunk = os.path.join(TMP_DIR, f"chunk_{uuid.uuid4().hex[:8]}.wav")
-            sf.write(chunk, data[i0:i1], sr)
-            try:
-                raw = self._raw_text(chunk, language, use_itn)
-            finally:
+            if self.backend != "funasr" and i0 == 0 and i1 == len(data):
+                raw = self._raw_text(wav_path, language, use_itn)
+            else:
+                if i1 - i0 < int(0.1 * sr):
+                    continue
+                chunk = os.path.join(TMP_DIR, f"chunk_{uuid.uuid4().hex[:8]}.wav")
                 try:
-                    os.remove(chunk)
-                except OSError:
-                    pass
-            if not raw:
-                continue
-            segments.append({
-                "start": round(start, 3),
-                "end": round(end, 3),
-                "raw": raw,
-                "text": clean_text(raw),
-                "text_rich": rich_text(raw),
-            })
+                    sf.write(chunk, data[i0:i1], sr, subtype="PCM_16")
+                    raw = self._raw_text(chunk, language, use_itn)
+                finally:
+                    with suppress(OSError):
+                        os.remove(chunk)
+            if raw:
+                segments.append(self._segment(start, end, raw))
         return segments
 
     # ---------------- 对外 ----------------
     def transcribe(self, audio_path: str, language: str = "auto",
                    use_itn: bool = True, timestamps: bool = True) -> Dict:
-        self.load()
+        with self._gate.inference():
+            self._ensure_loaded()
+            return self._transcribe(audio_path, language, use_itn, timestamps)
+
+    def _transcribe(self, audio_path: str, language: str, use_itn: bool, timestamps: bool) -> Dict:
         duration = probe_duration(audio_path)
-        t0 = time.time()
-        work_path = audio_path
-        decoded = None
-
-        if timestamps:
+        t0 = time.perf_counter()
+        segments = []
+        if timestamps or self.backend != "funasr":
             decoded = self._decode_wav(audio_path)
-            work_path = decoded
-            segments = self._segment_transcribe(work_path, language, use_itn)
-        else:
-            segments = []
-
-        if not segments:
-            raw = self._raw_text(audio_path, language, use_itn)
-            segments = [{
-                "start": 0.0,
-                "end": duration,
-                "raw": raw,
-                "text": clean_text(raw) if raw else "",
-                "text_rich": rich_text(raw) if raw else "",
-            }] if raw else []
-
-        if decoded and decoded != audio_path:
             try:
-                os.remove(decoded)
-            except OSError:
-                pass
+                segments = self._segment_transcribe(decoded, language, use_itn, timestamps)
+            finally:
+                if decoded != audio_path:
+                    with suppress(OSError):
+                        os.remove(decoded)
 
-        elapsed = time.time() - t0
+        if not segments and self.backend == "funasr":
+            raw = self._raw_text(audio_path, language, use_itn)
+            if raw:
+                segments = [self._segment(0.0, duration, raw)]
+
+        elapsed = time.perf_counter() - t0
 
         text = _join_text([s["text"] for s in segments])
         rtf = (elapsed / duration) if duration > 0 else 0.0
@@ -354,6 +465,7 @@ class ASREngine:
             "languages": languages,
             "emotion": emotions,
             "events": events,
+            "backend": self.backend,
             "device": self.device,
             "model": os.path.basename(self.model_dir),
         }
@@ -380,12 +492,14 @@ class ASREngine:
 
 
 _engine: Optional[ASREngine] = None
+_engine_lock = threading.Lock()
 
 
 def get_engine() -> ASREngine:
     global _engine
-    if _engine is None:
-        _engine = ASREngine()
+    with _engine_lock:
+        if _engine is None:
+            _engine = ASREngine()
     return _engine
 
 

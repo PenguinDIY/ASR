@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    SenseVoiceSmall 本地语音识别服务启动器（FunASR）
+    SenseVoiceSmall 本地语音识别服务启动器（FunASR / ONNX Runtime）
 
 .DESCRIPTION
     自动定位 ASR venv、模型目录与 ffmpeg，默认监听 127.0.0.1:50010。
@@ -18,7 +18,10 @@
     监听端口，默认 50010。
 
 .PARAMETER Device
-    cuda:0 或 cpu，默认自动检测。
+    FunASR 使用 cuda:0 或 cpu，默认自动检测。
+
+.PARAMETER Backend
+    funasr（默认）、onnx_cpu、onnx_cuda 或 onnx_int8。未指定时读取 ASR_BACKEND。
 
 .PARAMETER ModelDir
     模型目录，默认 <BASE>\models\SenseVoiceSmall。
@@ -31,7 +34,9 @@ param(
     [int]$Port = 50010,
     [string]$HostAddress = '127.0.0.1',
     [string]$Device = '',
-    [string]$ModelDir = ''
+    [string]$ModelDir = '',
+    [ValidateSet('funasr', 'onnx_cpu', 'onnx_cuda', 'onnx_int8')]
+    [string]$Backend = $(if ($env:ASR_BACKEND) { $env:ASR_BACKEND } else { 'funasr' })
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,13 +89,16 @@ Write-Host "python : $Py"
 Write-Host "asr    : $Asr"
 Write-Host "model  : $ModelDir"
 Write-Host "ffmpeg : $(if ($FFmpegBin) { $FFmpegBin } else { '(未找到)' })"
-Write-Host "device : $(if ($Device) { $Device } else { 'auto' })"
+Write-Host "backend: $Backend"
+if ($Backend -eq 'funasr') {
+    Write-Host "device : $(if ($env:ASR_DEVICE) { $env:ASR_DEVICE } else { 'auto' })"
+}
 Write-Host "url    : http://$HostAddress`:$Port"
 Write-Host "stop   : Ctrl+C"
 Write-Host ''
 
 Set-Location $Asr
-$asrArgs = @('-m', 'app.server', '--host', $HostAddress, '--port', "$Port", '--log-level', 'info')
+$asrArgs = @('-m', 'app.server', '--host', $HostAddress, '--port', "$Port", '--log-level', 'info', '--backend', $Backend.ToLowerInvariant())
 if ($Device)   { $asrArgs += @('--device', $Device) }
 if ($ModelDir) { $asrArgs += @('--model-dir', $ModelDir) }
 & $Py @asrArgs

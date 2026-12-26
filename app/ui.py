@@ -43,7 +43,7 @@ def transcribe(audio_path: str, language: str, use_itn: bool, timestamps: bool):
     meta = (
         f"**耗时** {res['elapsed']:.2f}s ｜ **音频** {res['duration']:.2f}s ｜ "
         f"**RTF** {res['rtf']:.3f} ｜ **语种** {res['language']} ｜ "
-        f"**设备** {res['device']}"
+        f"**后端** {res['backend']} ｜ **设备** {res['device']}"
     )
     if res["emotion"]:
         meta += f" ｜ **情感** {', '.join(res['emotion'])}"
@@ -56,7 +56,7 @@ def build_ui():
     with gr.Blocks(title="SenseVoiceSmall 本地语音识别") as demo:
         gr.Markdown(
             "# 🎙️ SenseVoiceSmall 本地语音识别\n"
-            "FunASR + SenseVoiceSmall ｜ 中 / 英 / 粤 / 日 / 韩 ｜ 本地 GPU 推理，音频不出本机\n\n"
+            f"当前后端：`{get_engine().backend}` ｜ 中 / 英 / 粤 / 日 / 韩 ｜ 本地推理，音频不出本机\n\n"
             "HTTP API：`POST /v1/audio/transcriptions`（OpenAI 兼容）、`POST /asr`；"
             "接口文档 `/docs`。"
         )

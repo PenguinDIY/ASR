@@ -18,17 +18,19 @@ START_TS = time.perf_counter()
 import argparse
 import asyncio
 import importlib
+import ipaddress
 import os
 import shutil
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from . import __version__
-from .engine import MODEL_DIR, OUT_DIR, get_engine
+from .engine import BACKENDS, MODEL_DIR, OUT_DIR, get_engine
+from .resources import ResourceBusy, ResourcePaused
 
 STATE = {"ready": False, "error": "", "startup_ms": {"total": 0}}
 LOCK = asyncio.Lock()  # 模型 generate 非线程安全，串行化请求
@@ -100,7 +102,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="SenseVoiceSmall ASR",
-    description="本地语音识别服务（FunASR + SenseVoiceSmall）",
+    description="本地语音识别服务（SenseVoiceSmall，FunASR / ONNX Runtime）",
     version=__version__,
     lifespan=lifespan,
 )
@@ -121,12 +123,55 @@ def health():
         "error": STATE["error"],
         "model": os.path.basename(engine.model_dir),
         "model_dir": engine.model_dir,
-        "vad_dir": engine.vad_dir if os.path.isdir(engine.vad_dir) else None,
+        "vad_dir": engine.vad_dir if engine.backend == "funasr" and os.path.isdir(engine.vad_dir) else None,
+        "backend": engine.backend,
+        "requested_backend": engine.requested_backend,
+        "backend_error": engine.backend_error,
+        "offload": engine.resource_status(),
         "device": engine.device,
         "version": __version__,
         "startup_ms": STATE["startup_ms"],
         "uptime_s": round(time.perf_counter() - START_TS, 1),
     }
+
+
+def _control(request: Request, *, loading: bool, hold: bool = False):
+    # 只认实际连接地址；不信任 Host、X-Forwarded-For 或浏览器的跨域请求。
+    try:
+        address = ipaddress.ip_address(request.client.host if request.client else "")
+        local = address.is_loopback
+    except ValueError:
+        local = False
+    if (not local or "origin" in request.headers
+            or request.headers.getlist("x-soulmate-control") != ["1"]):
+        raise HTTPException(403, "仅限本机控制请求")
+
+    engine = get_engine()
+    changed, status = False, 200
+    error = ""
+    if not STATE["ready"]:
+        status, error = 503, STATE["error"] or "模型仍在加载"
+    else:
+        try:
+            changed = engine.control(loading=loading, hold=hold)
+        except ResourceBusy as exc:
+            status, error = 409, str(exc)
+        except Exception as exc:
+            status, error = 500, f"{type(exc).__name__}: {exc}"
+    result = {"ok": status == 200, "changed": changed, "offload": engine.resource_status()}
+    if error:
+        result["error"] = error
+    return JSONResponse(result, status_code=status)
+
+
+@app.post("/api/offload")
+def offload(request: Request, hold: bool = False):
+    return _control(request, loading=False, hold=hold)
+
+
+@app.post("/api/load")
+def load(request: Request):
+    return _control(request, loading=True)
 
 
 @app.get("/")
@@ -143,6 +188,8 @@ def api_index():
         "docs": "/docs",
         "endpoints": {
             "GET /health": "健康检查与模型状态",
+            "POST /api/offload": "本机释放 GPU 资源，可选 hold=true 暂停自动回载",
+            "POST /api/load": "本机恢复 GPU 资源，解除暂停",
             "POST /v1/audio/transcriptions": "OpenAI 兼容转写（file/model/language/response_format）",
             "POST /asr": "原生转写，可返回分段、语种、情感、事件",
             "GET /v1/models": "OpenAI 兼容模型列表",
@@ -171,6 +218,8 @@ async def _transcribe_upload(upload: UploadFile, language: str, use_itn: bool,
                     path, language=language, use_itn=use_itn, timestamps=timestamps
                 )
             )
+    except ResourcePaused as exc:
+        raise HTTPException(503, str(exc)) from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -242,11 +291,14 @@ def main():
     parser = argparse.ArgumentParser(description="SenseVoiceSmall ASR server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=50010)
-    parser.add_argument("--device", default="", help="cuda:0 或 cpu，默认自动")
+    parser.add_argument("--backend", choices=BACKENDS, help="默认读取 ASR_BACKEND 或使用 funasr")
+    parser.add_argument("--device", default="", help="FunASR 使用 cuda:0 或 cpu，默认自动")
     parser.add_argument("--model-dir", default="", help=f"默认 {MODEL_DIR}")
     parser.add_argument("--log-level", default="info")
     args = parser.parse_args()
 
+    if args.backend:
+        os.environ["ASR_BACKEND"] = args.backend
     if args.device:
         os.environ["ASR_DEVICE"] = args.device
     if args.model_dir:
@@ -258,7 +310,7 @@ def main():
 
     import uvicorn
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
+    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level, proxy_headers=False)
 
 
 if __name__ == "__main__":
