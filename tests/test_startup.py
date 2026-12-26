@@ -38,7 +38,7 @@ class StartupTest(unittest.TestCase):
         model.inference.return_value = [{"value": []}]
         self.assertEqual(self.engine._vad_segments("silence.wav"), [])
         model.inference.side_effect = RuntimeError("VAD failed")
-        self.assertEqual(self.engine._vad_segments("bad.wav"), [])
+        self.assertEqual(self.engine._bounds([0] * 16000, True), [(0.0, 1.0)])
         self.factory.assert_called_once()
 
     def test_no_vad_directory(self):

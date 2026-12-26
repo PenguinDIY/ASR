@@ -19,7 +19,7 @@
 | 5 条示例（29.8 s 音频）总耗时 | 0.92 s |
 | 70 s 音频（4 段）总耗时 | 1.12 s |
 
-> `timestamps=true` 时先用 VAD 切成真实段落再逐段识别，短音频会多约 0.4–0.5 s 的解码开销；只要纯文本可用 `timestamps=false` 走整段识别，更快。
+> `timestamps=true` 返回 VAD 分段，`false` 时合并相邻语段并只返回整段文本。FunASR 对一次请求只做一次 VAD，再对内存切片直接推理。
 
 ## 目录结构
 
@@ -61,7 +61,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\projects\voice\ASR\script
 
 首次加载约 5–11 s，以 `/health` 返回 `ready: true` 为准。`startup_ms.total` 是从服务模块开始导入到模型初始化结束的毫秒数（失败时也返回）。分项为 `server`、`torch`、`funasr`、`device` 和 `model`，其中 `model` 包含内置 VAD。
 
-仅调用 API 不加载 Gradio；首次访问 `/` 或 `/ui` 才初始化界面，耗时不计入启动时间。时间戳分段复用已加载的 VAD，只有旧版 FunASR 未暴露所需接口时才另行加载。无 VAD 或检测不到边界时，仍按整段转写。
+仅调用 API 不加载 Gradio；首次访问 `/` 或 `/ui` 才初始化界面，耗时不计入启动时间。时间戳分段复用已加载的 VAD，只有旧版 FunASR 未暴露所需接口时才另行加载。未配置 VAD 或检测出错时按最长 30 秒分块转写；成功检测为静音时返回空结果。
+
+上传文件直接从 FastAPI 提供的文件对象读取，SoundFile 解码并按需混音、重采样到 16 kHz；不支持的格式回退到 ffmpeg 管道，不额外创建上传副本或分段 WAV。`/asr` 和 OpenAI 兼容的 `verbose_json` 返回 `timing_ms`（解码、分段、推理、后处理、总计），不含网络、排队和模型换入时间。时长和 RTF 按解码采样数计算。
 
 ## 选择推理后端
 
@@ -81,7 +83,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\projects\voice\ASR\script
 | `onnx_cuda` | CUDA:0 | `onnx/model.onnx`，需要 CUDAExecutionProvider |
 
 - ONNX 的设备由后端名决定。启动时 ONNX 加载失败会尝试 FunASR；`onnx_cpu` / `onnx_int8` 回退也固定在 CPU。`/health` 的 `requested_backend`、`backend` 和 `backend_error` 分别表示选择、实际后端、回退原因；启动失败另见 `error`。ONNX 的 `startup_ms.onnx` 是导入和创建会话时间，成功时也计为 `model`，勿相加。
-- ONNX 推理不依赖 torch/FunASR。先用 ffmpeg 转成 16 kHz 单声道 PCM16 WAV，失败时用 soundfile（变采样率另需 SciPy）。`timestamps=true` 使用 20 ms 能量帧与约 0.5 s 停顿切分，并在语音两端留约 0.2 s；嘈杂环境、低音量和呼吸停顿的边界可能与 fsmn-vad 不同。连续音频最多每 30 s 切一次，即使 `timestamps=false` 也限制模型输入并仅合并文本，不返回分段。
+- ONNX 推理不依赖 torch/FunASR。使用相同的内存解码流程（变采样率需 SciPy），在内存中转换为 PCM16 幅值。`timestamps=true` 使用 20 ms 能量帧与约 0.5 s 停顿切分，并在语音两端留约 0.2 s；嘈杂环境、低音量和呼吸停顿的边界可能与 fsmn-vad 不同。连续音频最多每 30 s 切一次，即使 `timestamps=false` 也限制模型输入并仅合并文本，不返回分段。
 - `language`、`use_itn` 仍传给模型；从原始标签提取语言、情感、事件，保留模型标点与数字。ONNX 使用轻量标签清理和表情映射，`text_rich` 的表情合并、空格等可能与 FunASR 有差异。
 
 ## HTTP API

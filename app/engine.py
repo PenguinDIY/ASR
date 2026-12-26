@@ -28,8 +28,7 @@ import re
 import subprocess
 import threading
 import time
-import uuid
-from contextlib import suppress
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Tuple
 
 from . import light_audio
@@ -65,24 +64,36 @@ def _filter_kwargs(func, kwargs: Dict) -> Dict:
     return {k: v for k, v in kwargs.items() if k in params}
 
 
-def probe_duration(path: str) -> float:
-    """优先用 ffprobe，其次 soundfile，最后返回 0。"""
+def decode_audio(source):
+    """Decode once from a local path or FastAPI's seekable upload, at 16 kHz mono."""
+    import numpy as np
+    import soundfile as sf
+
     try:
-        out = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "default=noprint_wrappers=1:nokey=1", path],
-            capture_output=True, text=True, timeout=30,
-        )
-        if out.returncode == 0 and out.stdout.strip():
-            return float(out.stdout.strip())
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    try:
-        import soundfile as sf
-        info = sf.info(path)
-        return float(info.frames) / float(info.samplerate)
-    except Exception:
-        return 0.0
+        samples, rate = sf.read(source, dtype="float32", always_2d=True)
+    except (RuntimeError, ValueError):
+        # Formats not supported by libsndfile (e.g. browser WebM/Opus).
+        # Never pass an upload name or arbitrary playlist URL to ffmpeg.
+        context = nullcontext(source) if hasattr(source, "read") else open(source, "rb")
+        with context as file:
+            file.seek(0)
+            try:
+                result = subprocess.run(
+                    ["ffmpeg", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "pipe",
+                     "-i", "pipe:0", "-vn", "-ar", "16000", "-ac", "1", "-f", "f32le", "pipe:1"],
+                    input=file.read(), capture_output=True, check=True, timeout=600,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ValueError("无法解码音频，请检查文件格式及 ffmpeg") from exc
+        samples = np.frombuffer(result.stdout, dtype="<f4").copy()
+    else:
+        samples = samples[:, 0] if samples.shape[1] == 1 else samples.mean(axis=1)
+        if rate != 16000:
+            from scipy.signal import resample_poly
+            samples = resample_poly(samples, 16000, rate)
+    if not samples.size or not np.isfinite(samples).all():
+        raise ValueError("音频为空或包含无效采样")
+    return np.ascontiguousarray(samples, dtype=np.float32)
 
 
 def _plain_text(rich: str) -> str:
@@ -306,74 +317,43 @@ class ASREngine:
             return before != (self.loaded, self._gate.paused)
 
     # ---------------- 内部：识别 ----------------
-    def _raw_text(self, audio_path: str, language: str, use_itn: bool) -> str:
+    def _raw_text(self, samples, language: str, use_itn: bool) -> str:
         if self.backend != "funasr":
-            return self._model.recognize(audio_path, language or "auto", bool(use_itn))
-        gen_kwargs = dict(
-            input=audio_path,
-            cache={},
-            language=language or "auto",
-            use_itn=bool(use_itn),
-            batch_size_s=60,
-            merge_vad=True,
-            merge_length_s=15,
-        )
-        gen_kwargs = _filter_kwargs(self._model.generate, gen_kwargs)
-        res = self._model.generate(**gen_kwargs)
-        items = res if isinstance(res, list) else [res]
-        return " ".join(
-            (item.get("text") or "") for item in items
-            if isinstance(item, dict) and item.get("text")
-        ).strip()
+            return self._model.recognize_samples(samples, language or "auto", bool(use_itn))
+        # AutoModel.generate would run the configured VAD again on every slice.
+        result = self._model.inference(input=samples, cache={}, language=language or "auto",
+                                       use_itn=bool(use_itn), fs=self.sample_rate)
+        items = result if isinstance(result, list) else [result]
+        return " ".join(item["text"] for item in items if isinstance(item, dict) and item.get("text")).strip()
 
-    def _decode_wav(self, src: str) -> str:
-        """转为 16k 单声道 PCM16；ONNX 无 ffmpeg 时用 soundfile 兜底。"""
-        os.makedirs(TMP_DIR, exist_ok=True)
-        dst = os.path.join(TMP_DIR, f"{uuid.uuid4().hex[:8]}.wav")
-        try:
-            subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-i", src,
-                 "-vn", "-ar", str(self.sample_rate), "-ac", "1", "-c:a", "pcm_s16le", dst],
-                check=True, capture_output=True, timeout=600,
-            )
-            return dst
-        except (OSError, subprocess.SubprocessError):
-            with suppress(OSError):
-                os.remove(dst)
-            if self.backend == "funasr":
-                return src
-        import soundfile as sf
-        data, rate = sf.read(src, dtype="float32", always_2d=True)
-        mono = data.mean(axis=1)
-        if rate != self.sample_rate:
-            from scipy.signal import resample_poly
-            mono = resample_poly(mono, self.sample_rate, rate)
-        try:
-            sf.write(dst, mono, self.sample_rate, subtype="PCM_16")
-        except Exception:
-            with suppress(OSError):
-                os.remove(dst)
-            raise
-        return dst
-
-    def _vad_segments(self, wav_path: str) -> List[Tuple[float, float]]:
-        """返回 [(start_s, end_s), ...]，失败返回空列表。"""
+    def _vad_segments(self, samples) -> List[Tuple[float, float]]:
         if not os.path.isdir(self.vad_dir):
             return []
-        try:
-            if self._vad_kwargs is not None:
-                res = self._model.inference(
-                    input=wav_path, model=self._model.vad_model,
-                    kwargs=self._vad_kwargs.copy(), cache={},
-                )
+        if self._vad_kwargs is not None:
+            res = self._model.inference(input=samples, model=self._model.vad_model,
+                                        kwargs=self._vad_kwargs.copy(), cache={})
+        else:
+            res = self._load_fallback_vad().generate(input=samples, cache={})
+        values = res[0].get("value") if isinstance(res, list) and res else None
+        return [(float(a) / 1000.0, float(b) / 1000.0) for a, b in (values or [])]
+
+    def _bounds(self, samples, timestamps):
+        if self.backend != "funasr":
+            return light_audio.energy_segments(samples, self.sample_rate, timestamps)
+        if os.path.isdir(self.vad_dir):
+            try:
+                bounds = self._vad_segments(samples)
+            except Exception as exc:
+                import logging
+                logging.warning("VAD 失败，使用有界整段识别: %s", exc)
             else:
-                res = self._load_fallback_vad().generate(input=wav_path, cache={})
-            values = res[0].get("value") if isinstance(res, list) and res else None
-            if not values:
-                return []
-            return [(float(a) / 1000.0, float(b) / 1000.0) for a, b in values]
-        except Exception:
-            return []
+                # A successful empty VAD result is silence, not a reason to retry.
+                if not timestamps and len(bounds) > 1:
+                    from funasr.utils.vad_utils import merge_vad
+                    merged = merge_vad([[round(a * 1000), round(b * 1000)] for a, b in bounds], 15000)
+                    return [(a / 1000, b / 1000) for a, b in merged]
+                return bounds
+        return light_audio.energy_segments(samples, self.sample_rate, False)
 
     def _segment(self, start: float, end: float, raw: str) -> Dict:
         rich = rich_text(raw) if self.backend == "funasr" else light_audio.render(raw)
@@ -382,85 +362,50 @@ class ASREngine:
             "text": _plain_text(rich), "text_rich": rich,
         }
 
-    def _segment_transcribe(self, wav_path: str, language: str,
-                            use_itn: bool, timestamps: bool) -> List[Dict]:
-        import soundfile as sf
-
-        try:
-            data, sr = sf.read(wav_path, dtype="float32", always_2d=False)
-        except Exception:
-            if self.backend != "funasr":
-                raise
-            return []
-
-        if self.backend == "funasr":
-            bounds = self._vad_segments(wav_path)
-        else:
-            bounds = light_audio.energy_segments(data, sr, timestamps)
-
-        segments: List[Dict] = []
-        os.makedirs(TMP_DIR, exist_ok=True)
-        for start, end in bounds:
-            i0 = max(0, int(start * sr))
-            i1 = min(len(data), int(end * sr))
-            if self.backend != "funasr" and i0 == 0 and i1 == len(data):
-                raw = self._raw_text(wav_path, language, use_itn)
-            else:
-                if i1 - i0 < int(0.1 * sr):
-                    continue
-                chunk = os.path.join(TMP_DIR, f"chunk_{uuid.uuid4().hex[:8]}.wav")
-                try:
-                    sf.write(chunk, data[i0:i1], sr, subtype="PCM_16")
-                    raw = self._raw_text(chunk, language, use_itn)
-                finally:
-                    with suppress(OSError):
-                        os.remove(chunk)
-            if raw:
-                segments.append(self._segment(start, end, raw))
-        return segments
-
-    # ---------------- 对外 ----------------
-    def transcribe(self, audio_path: str, language: str = "auto",
-                   use_itn: bool = True, timestamps: bool = True) -> Dict:
+    def transcribe(self, audio_path, language: str = "auto", use_itn: bool = True,
+                   timestamps: bool = True) -> Dict:
         with self._gate.inference():
             self._ensure_loaded()
             return self._transcribe(audio_path, language, use_itn, timestamps)
 
-    def _transcribe(self, audio_path: str, language: str, use_itn: bool, timestamps: bool) -> Dict:
-        duration = probe_duration(audio_path)
+    def _transcribe(self, audio_path, language: str, use_itn: bool, timestamps: bool) -> Dict:
         t0 = time.perf_counter()
+        data = decode_audio(audio_path)
+        duration = len(data) / self.sample_rate
+        decoded = time.perf_counter()
+        bounds = self._bounds(data, timestamps)
+        segmented = time.perf_counter()
         segments = []
-        if timestamps or self.backend != "funasr":
-            decoded = self._decode_wav(audio_path)
-            try:
-                segments = self._segment_transcribe(decoded, language, use_itn, timestamps)
-            finally:
-                if decoded != audio_path:
-                    with suppress(OSError):
-                        os.remove(decoded)
-
-        if not segments and self.backend == "funasr":
-            raw = self._raw_text(audio_path, language, use_itn)
+        inference = 0.0
+        for start, end in bounds:
+            begin = max(0, round(start * self.sample_rate))
+            stop = min(len(data), round(end * self.sample_rate))
+            if stop <= begin:
+                continue
+            before = time.perf_counter()
+            raw = self._raw_text(data[begin:stop], language, use_itn)
+            inference += time.perf_counter() - before
             if raw:
-                segments = [self._segment(0.0, duration, raw)]
-
-        elapsed = time.perf_counter() - t0
+                segments.append(self._segment(begin / self.sample_rate, stop / self.sample_rate, raw))
 
         text = _join_text([s["text"] for s in segments])
-        rtf = (elapsed / duration) if duration > 0 else 0.0
 
         raws = [s.get("raw", "") for s in segments]
         languages = sorted({m for raw in raws for m in LANG_RE.findall(raw)})
         emotions = sorted({m for raw in raws for m in EMO_RE.findall(raw)})
         events = sorted({m for raw in raws for m in EVENT_RE.findall(raw)})
 
+        elapsed = time.perf_counter() - t0
+        timings = {"decode": decoded - t0, "vad": segmented - decoded, "inference": inference,
+                   "postprocess": max(0.0, elapsed - (segmented - t0) - inference), "total": elapsed}
         return {
+            "timing_ms": {key: round(value * 1000, 2) for key, value in timings.items()},
             "text": text,
             "text_rich": _join_text([s.get("text_rich", "") for s in segments]),
             "segments": segments if timestamps else [],
             "duration": round(duration, 3),
             "elapsed": round(elapsed, 3),
-            "rtf": round(rtf, 3),
+            "rtf": round(elapsed / duration, 3),
             "language": languages[0] if languages else (language or "auto"),
             "languages": languages,
             "emotion": emotions,

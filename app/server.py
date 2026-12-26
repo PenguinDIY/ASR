@@ -20,8 +20,6 @@ import asyncio
 import importlib
 import ipaddress
 import os
-import shutil
-import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -34,22 +32,6 @@ from .resources import ResourceBusy, ResourcePaused
 
 STATE = {"ready": False, "error": "", "startup_ms": {"total": 0}}
 LOCK = asyncio.Lock()  # 模型 generate 非线程安全，串行化请求
-
-
-def _save_upload(upload: UploadFile) -> str:
-    os.makedirs(OUT_DIR, exist_ok=True)
-    suffix = os.path.splitext(upload.filename or "")[1].lower() or ".wav"
-    path = os.path.join(OUT_DIR, f"upload_{uuid.uuid4().hex[:8]}{suffix}")
-    with open(path, "wb") as f:
-        shutil.copyfileobj(upload.file, f, 1024 * 1024)
-    return path
-
-
-def _cleanup(path: str):
-    try:
-        os.remove(path)
-    except OSError:
-        pass
 
 
 def _segments_payload(segments):
@@ -209,13 +191,12 @@ async def _transcribe_upload(upload: UploadFile, language: str, use_itn: bool,
                              timestamps: bool) -> dict:
     if not STATE["ready"]:
         raise HTTPException(status_code=503, detail=STATE["error"] or "模型仍在加载")
-    path = _save_upload(upload)
     try:
         async with LOCK:
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
                 None, lambda: get_engine().transcribe(
-                    path, language=language, use_itn=use_itn, timestamps=timestamps
+                    upload.file, language=language, use_itn=use_itn, timestamps=timestamps
                 )
             )
     except ResourcePaused as exc:
@@ -224,8 +205,6 @@ async def _transcribe_upload(upload: UploadFile, language: str, use_itn: bool,
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"{type(exc).__name__}: {exc}")
-    finally:
-        _cleanup(path)
 
 
 @app.post("/v1/audio/transcriptions")
@@ -259,6 +238,7 @@ async def openai_transcriptions(
             "emotion": result["emotion"],
             "events": result["events"],
             "rtf": result["rtf"],
+            "timing_ms": result["timing_ms"],
             "model": model,
         })
     return JSONResponse({"text": result["text"]})

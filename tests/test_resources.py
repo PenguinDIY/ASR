@@ -4,7 +4,6 @@ import sys
 import tempfile
 import threading
 import unittest
-import wave
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -45,7 +44,7 @@ class ResourceTest(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.model = engine.ASREngine(model_dir=".", vad_dir=".", backend="onnx_cuda")
         self.factory = Mock(side_effect=lambda path, name: SimpleNamespace(
-            device="cuda:0" if name == "onnx_cuda" else "cpu", recognize=Mock()))
+            device="cuda:0" if name == "onnx_cuda" else "cpu", recognize_samples=Mock()))
         self.auto = Mock()
         self.cuda = Mock()
         self.cuda.is_initialized.return_value = self.cuda.is_available.return_value = True
@@ -169,9 +168,10 @@ class ResourceTest(unittest.TestCase):
         self.cuda.empty_cache.assert_called_once()
 
     def test_onnx_decode_segments_tags_and_cleanup(self):
-        def recognize(path, language, itn):
-            with wave.open(path, "rb") as wav:
-                self.assertEqual((wav.getnchannels(), wav.getframerate(), wav.getsampwidth()), (1, 16000, 2))
+        def recognize(samples, language, itn):
+            self.assertEqual(samples.dtype, np.float32)
+            self.assertEqual(samples.ndim, 1)
+            self.assertTrue(samples.flags.c_contiguous)
             self.assertEqual(language, "zh")
             self.assertFalse(itn)
             return "<|zh|><|HAPPY|><|Applause|><|woitn|> 你  好！"
@@ -180,7 +180,7 @@ class ResourceTest(unittest.TestCase):
         with patch.dict(sys.modules, {"torch": None, "funasr": None,
                                      "funasr.utils.postprocess_utils": None}), \
                 patch.object(engine.subprocess, "run", side_effect=FileNotFoundError), client_from() as client:
-            self.model._model.recognize.side_effect = recognize
+            self.model._model.recognize_samples.side_effect = recognize
             data = {"language": "zh", "use_itn": "false"}
             result = client.post("/asr", files={"file": pair_wav()}, data=data).json()
             self.assertEqual(result["text"], "你 好！你 好！")
@@ -193,7 +193,7 @@ class ResourceTest(unittest.TestCase):
             result = client.post("/asr", files={"file": pair_wav()}, data=data).json()
             self.assertEqual(result["segments"], [])
             self.assertEqual(result["text"], "你 好！")
-            self.model._model.recognize.side_effect = ValueError("bad input")
+            self.model._model.recognize_samples.side_effect = ValueError("bad input")
             self.assertEqual(client.post("/asr", files={"file": pair_wav()}).status_code, 500)
             self.assertEqual(self.model.resource_status()["active_requests"], 0)
             self.assertFalse(list(self.tmp.iterdir()))

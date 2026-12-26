@@ -104,6 +104,16 @@ class OnnxBackend:
             if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (16000, 1, 2):
                 raise ValueError("需要 16 kHz 单声道 PCM16 WAV")
             pcm = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2")
+        return self._recognize_pcm(pcm, language, use_itn)
+
+    def recognize_samples(self, samples, language: str, use_itn: bool) -> str:
+        """Use an in-memory 16 kHz mono slice with the original PCM16 scaling."""
+        pcm = np.clip(np.rint(samples * 32768), -32768, 32767).astype(np.int16)
+        return self._recognize_pcm(pcm, language, use_itn)
+
+    def _recognize_pcm(self, pcm, language, use_itn):
+        if language not in _LANGUAGES:
+            raise ValueError(f"不支持的 SenseVoice 语言: {language}")
         features = _features(pcm, self._cmvn)
         logits, lengths = self._session.run(["ctc_logits", "encoder_out_lens"], {
             "speech": features[None, :, :],
