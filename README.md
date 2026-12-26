@@ -59,7 +59,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\projects\voice\ASR\script
 - Swagger：<http://127.0.0.1:50010/docs>
 - 健康检查：<http://127.0.0.1:50010/health>
 
-首次加载约 5–11 s，看到 `Uvicorn running on http://127.0.0.1:50010` 即可用。
+首次加载约 5–11 s，以 `/health` 返回 `ready: true` 为准。`startup_ms.total` 是从服务模块开始导入到模型初始化结束的毫秒数（失败时也返回）。分项为 `server`、`torch`、`funasr`、`device` 和 `model`，其中 `model` 包含内置 VAD。
+
+仅调用 API 不加载 Gradio；首次访问 `/` 或 `/ui` 才初始化界面，耗时不计入启动时间。时间戳分段复用已加载的 VAD，只有旧版 FunASR 未暴露所需接口时才另行加载。无 VAD 或检测不到边界时，仍按整段转写。
 
 ## HTTP API
 
@@ -159,10 +161,18 @@ $env:Path = "C:\projects\voice\tools\ffmpeg\bin;$env:Path"
 C:\projects\voice\tools\venvs\asr\Scripts\python.exe C:\projects\voice\ASR\scripts\test-asr.py
 ```
 
+在 `ASR` 目录运行回归测试（无需启动服务）。默认使用模拟模型；设置 `ASR_TEST_CPU=1` 后还会用本地权重及五语种示例验证分段、字幕和 Gradio 上传与队列转写。
+
+```powershell
+$env:Path = "$(Resolve-Path ..\tools\ffmpeg\bin);$env:Path"
+$env:ASR_TEST_CPU = '1'
+..\tools\venvs\asr\Scripts\python.exe -B -m unittest discover -s tests -v
+```
+
 ## 已知问题
 
 **1. 首次请求超时 / 503**
-模型加载 5–11 s，加载期间 `/health` 返回 `loading`、转写接口返回 503。等 `/health` 里 `"ready": true` 再请求。
+服务启动期间可能尚未监听。等 `/health` 里 `"ready": true` 再请求；模型加载失败时查看 `error`，此时转写接口返回 503。
 
 **2. mp3/m4a 解码失败**
 启动脚本会把 `tools\ffmpeg\bin` 加到 PATH；手动调用时也要加，否则 torchaudio 找不到 ffmpeg（`Couldn't find ffmpeg` 警告）。

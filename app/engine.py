@@ -25,6 +25,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from typing import Dict, List, Optional, Tuple
@@ -123,29 +124,40 @@ class ASREngine:
         self.device = device or os.environ.get("ASR_DEVICE") or ""
         self.sample_rate = 16000
         self.load_seconds = 0.0
+        self.startup_ms: Dict[str, int] = {}
         self._model = None
-        self._vad = None
+        self._vad_kwargs = None
+        self._fallback_vad = None
+        # Gradio 回调和 HTTP 请求在不同线程，共用同一个有运行时状态的模型。
+        self._inference_lock = threading.Lock()
 
     # ---------------- 加载 ----------------
     def load(self):
         if self._model is not None:
             return self
 
+        self.startup_ms.clear()
         if not os.path.isdir(self.model_dir):
             raise RuntimeError(
                 f"SenseVoice 权重不存在: {self.model_dir}\n"
                 f"请先运行 ASR\\scripts\\download-model.ps1"
             )
 
+        t0 = time.perf_counter()
         import torch
+        self.startup_ms["torch"] = round((time.perf_counter() - t0) * 1000)
+        t0 = time.perf_counter()
         from funasr import AutoModel
+        self.startup_ms["funasr"] = round((time.perf_counter() - t0) * 1000)
 
+        t0 = time.perf_counter()
         if not self.device:
             self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
         device_arg = self.device
         if device_arg.startswith("cuda") and not torch.cuda.is_available():
             device_arg = "cpu"
         self.device = device_arg
+        self.startup_ms["device"] = round((time.perf_counter() - t0) * 1000)
 
         kwargs = dict(
             model=self.model_dir,
@@ -159,15 +171,24 @@ class ASREngine:
         )
         kwargs = _filter_kwargs(AutoModel.__init__, {k: v for k, v in kwargs.items() if v is not None})
 
-        t0 = time.time()
-        self._model = AutoModel(**kwargs)
-        self.load_seconds = time.time() - t0
+        t0 = time.perf_counter()
+        try:
+            model = AutoModel(**kwargs)
+        finally:
+            self.load_seconds = time.perf_counter() - t0
+            self.startup_ms["model"] = round(self.load_seconds * 1000)
+        # generate 会把本次请求的参数写回 vad_kwargs，保留初始配置用于独立分段。
+        if (getattr(model, "vad_model", None) is not None
+                and callable(getattr(model, "inference", None))
+                and isinstance(getattr(model, "vad_kwargs", None), dict)):
+            self._vad_kwargs = model.vad_kwargs.copy()
+        self._model = model
         return self
 
-    def _load_vad(self):
-        """单独加载 VAD，用于取真实分段边界。"""
-        if self._vad is not None:
-            return self._vad
+    def _load_fallback_vad(self):
+        """仅在旧版 FunASR 未暴露内置 VAD 推理接口时加载。"""
+        if self._fallback_vad is not None:
+            return self._fallback_vad
         from funasr import AutoModel
 
         kwargs = dict(
@@ -179,8 +200,8 @@ class ASREngine:
             log_level="ERROR",
         )
         kwargs = _filter_kwargs(AutoModel.__init__, kwargs)
-        self._vad = AutoModel(**kwargs)
-        return self._vad
+        self._fallback_vad = AutoModel(**kwargs)
+        return self._fallback_vad
 
     @property
     def loaded(self) -> bool:
@@ -198,7 +219,8 @@ class ASREngine:
             merge_length_s=15,
         )
         gen_kwargs = _filter_kwargs(self._model.generate, gen_kwargs)
-        res = self._model.generate(**gen_kwargs)
+        with self._inference_lock:
+            res = self._model.generate(**gen_kwargs)
         items = res if isinstance(res, list) else [res]
         return " ".join(
             (item.get("text") or "") for item in items
@@ -224,8 +246,14 @@ class ASREngine:
         if not os.path.isdir(self.vad_dir):
             return []
         try:
-            vad = self._load_vad()
-            res = vad.generate(input=wav_path, cache={})
+            with self._inference_lock:
+                if self._vad_kwargs is not None:
+                    res = self._model.inference(
+                        input=wav_path, model=self._model.vad_model,
+                        kwargs=self._vad_kwargs.copy(), cache={},
+                    )
+                else:
+                    res = self._load_fallback_vad().generate(input=wav_path, cache={})
             values = res[0].get("value") if isinstance(res, list) and res else None
             if not values:
                 return []

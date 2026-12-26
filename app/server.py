@@ -10,24 +10,27 @@
 """
 from __future__ import annotations
 
+import time
+
+# 从服务模块开始导入计时，包含 FastAPI、路由注册及启动器初始化。
+START_TS = time.perf_counter()
+
 import argparse
 import asyncio
+import importlib
 import os
 import shutil
-import time
 import uuid
-from contextlib import asynccontextmanager
-from typing import Optional
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
 from . import __version__
-from .engine import MODEL_DIR, OUT_DIR, VAD_DIR, get_engine
+from .engine import MODEL_DIR, OUT_DIR, get_engine
 
-START_TS = time.time()
-STATE = {"ready": False, "error": ""}
+STATE = {"ready": False, "error": "", "startup_ms": {"total": 0}}
 LOCK = asyncio.Lock()  # 模型 generate 非线程安全，串行化请求
 
 
@@ -54,16 +57,45 @@ def _segments_payload(segments):
     ]
 
 
+async def _build_ui_app():
+    # 仅将导入移出事件循环。Gradio 5.4 构造队列锁时需要当前线程有事件循环。
+    gr = await asyncio.to_thread(importlib.import_module, "gradio")
+    from .ui import build_ui
+
+    # 外层已挂到 /ui，子应用单独托管 Gradio 路由、队列和生命周期。
+    return gr.mount_gradio_app(FastAPI(), build_ui(), path="/")
+
+
+async def _lazy_ui(scope, receive, send):
+    state = scope["app"].state
+    async with state.ui_lock:
+        if state.ui_app is None:
+            try:
+                ui = await _build_ui_app()
+                await state.ui_stack.enter_async_context(ui.router.lifespan_context(ui))
+            except Exception as exc:
+                raise HTTPException(503, f"Gradio 界面加载失败：{exc}") from exc
+            state.ui_app = ui
+    await state.ui_app(scope, receive, send)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    startup_ms = {"server": round((time.perf_counter() - START_TS) * 1000)}
+    STATE.update(ready=False, error="", startup_ms=startup_ms)
     engine = get_engine()
     try:
         engine.load()
         STATE["ready"] = True
-        STATE["error"] = ""
     except Exception as exc:  # 让 /health 能看到失败原因，而不是起不来
         STATE["error"] = f"{type(exc).__name__}: {exc}"
-    yield
+    startup_ms.update(engine.startup_ms)
+    startup_ms["total"] = round((time.perf_counter() - START_TS) * 1000)
+    async with AsyncExitStack() as stack:
+        app.state.ui_lock = asyncio.Lock()
+        app.state.ui_stack = stack
+        app.state.ui_app = None
+        yield
 
 
 app = FastAPI(
@@ -89,10 +121,11 @@ def health():
         "error": STATE["error"],
         "model": os.path.basename(engine.model_dir),
         "model_dir": engine.model_dir,
-        "vad_dir": VAD_DIR if os.path.isdir(VAD_DIR) else None,
+        "vad_dir": engine.vad_dir if os.path.isdir(engine.vad_dir) else None,
         "device": engine.device,
         "version": __version__,
-        "uptime_s": round(time.time() - START_TS, 1),
+        "startup_ms": STATE["startup_ms"],
+        "uptime_s": round(time.perf_counter() - START_TS, 1),
     }
 
 
@@ -202,13 +235,7 @@ async def asr(
     return JSONResponse(result)
 
 
-# ---- Gradio 界面挂到 /ui ----
-from .ui import build_ui  # noqa: E402  (放在路由定义之后，避免循环导入)
-
-demo = build_ui()
-import gradio as gr  # noqa: E402
-
-app = gr.mount_gradio_app(app, demo, path="/ui")
+app.mount("/ui", _lazy_ui)
 
 
 def main():
